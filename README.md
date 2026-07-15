@@ -20,9 +20,7 @@
 
 ## 1. 아키텍처 구성도
 
-<!-- 구성도 이미지 삽입 -->
-![AWS Architecture](diagrams/aws-architecture.png)
-
+<img width="781" height="935" alt="Image" src="https://github.com/user-attachments/assets/2f74848b-d0a0-44ca-ab44-d07d23663f70" />
 ### 요청 흐름
 
 ```
@@ -117,9 +115,6 @@
 - **비용 최적화 지점**: S3 Gateway VPC Endpoint는 무료이며, 로그 업로드 트래픽(전송량의 대부분)이 NAT의 GB당 처리 비용을 우회합니다. NAT는 프로덕션 기준 AZ별 1개, 개발 환경은 `single_nat_gateway = true`로 1개만 생성합니다.
 - **IAM 최소 권한**: API 태스크는 `sqs:SendMessage`만, Consumer 태스크는 SQS 수신·삭제와 대상 버킷 `s3:PutObject`만 허용합니다.
 
-### 컨테이너 이미지: ECR 권장 (Docker Hub 사용 가능하나 비권장)
-
-이미지 URI는 변수라 Docker Hub(`docker.io/<repo>:<tag>`)도 동작합니다. 다만 Private Subnet의 모든 태스크가 NAT Gateway의 단일 IP로 pull하므로, Docker Hub의 IP당 rate limit에 걸리면 오토스케일링·장애 복구 시 태스크 기동 자체가 실패할 수 있습니다. 배포 안정성을 위해 ECR 사용을 권장합니다.
 
 ---
 
@@ -141,7 +136,7 @@ terraform/
 
 ★ 과제에서 요구한 핵심 인프라(VPC/Subnet 구성, API 서버용 ECS 인프라)에 해당합니다.
 
-### 사용 방법 (참고 — 실제 실행 검증은 과제 범위 외)
+### 사용 방법
 
 ```bash
 cd terraform
