@@ -1,140 +1,140 @@
 # 게임 로그 수집 파이프라인 — AWS 인프라 아키텍처 설계 및 IaC
 
-> 과제 ①: AWS 아키텍처 구성도 설계 + Terraform 코드 제출 
-
-로컬 Docker Compose로 구현한 파이프라인(`FastAPI → Redis Streams → Consumer → MongoDB`)을 AWS 프로덕션 환경으로 확장한 설계입니다. 수집 API → 버퍼 → 비동기 소비 → 저장이라는 구조는 그대로 유지하고, 각 구성요소를 AWS 서비스로 매핑했습니다.
+게임 로그 수집 파이프라인을 AWS 프로덕션 환경에 맞게 설계했습니다. **클라우드 환경의 특성에 맞춰 아키텍처를 설계**하여 비용과 운영 부담을 최소화하는 것을 목표로 했습니다.
 
 ---
 
-## 0. 설계 대전제: 비용 효율
+## 0. 설계 원칙
 
-클라우드 설계에서 "좋은 서비스"를 나열하는 것과 "필요한 서비스"를 고르는 것은 다릅니다. 본 설계는 아래 기준으로 서비스를 선택했습니다.
+두 가지 원칙으로 컴포넌트를 선택했습니다. 각 선택의 구체적인 근거는 2장에서 다룹니다.
 
-- **워크로드에 없는 요구사항을 위해 비용을 지불하지 않는다.** 게임 로그는 write-heavy / read-rare 워크로드이며, 현재 요구사항은 "적재"까지다. 순서 보장·재생·실시간 조회처럼 지금 필요 없는 기능은 확장 방향으로만 남긴다.
-- **상시 기동 리소스를 최소화한다.** 서버리스(SQS, S3)로 대체 가능한 구간에 상시 인스턴스(Kinesis 샤드, DB 클러스터)를 두지 않는다.
-- **관리 컴포넌트 수 자체를 줄인다.** 구성요소가 하나 줄면 비용뿐 아니라 장애 지점과 운영 부담이 함께 준다.
+- **원칙 1 — 비용 효율성**: 상시 실행되는 서버·클러스터를 최소화하고, 쓴 만큼만 과금되는 서버리스/관리형 컴포넌트로 대체합니다. 게임 로그는 **한 번 쓰고 거의 조회하지 않는(write-once, read-rarely)** 데이터라, 이를 위해 저장소를 24시간 켜 두는 것은 낭비이기 때문입니다.
+- **원칙 2 — 운영 효율성**: 장애·패치·모니터링 대상이 되는 컴포넌트 수 자체를 줄입니다. 버퍼링·배치·적재를 관리형 서비스에 맡겨 직접 운영할 표면을 최소화합니다.
 
-이 기준에 따라 버퍼는 **SQS**, 저장소는 **S3**, 컴퓨팅은 **ECS Fargate**를 선택했습니다. 각 판단 근거는 아래 3~5장에 정리합니다.
+> 이 원칙에 따라 초기 1차안(Kinesis Data Streams + ECS Consumer + DocumentDB)을 **Firehose + S3 + Glacier**로 단순화했습니다.
 
 ---
 
 ## 1. 아키텍처 구성도
 
-<img width="781" height="935" alt="Image" src="https://github.com/user-attachments/assets/2f74848b-d0a0-44ca-ab44-d07d23663f70" />
+<img width="623" height="843" alt="Image" src="https://github.com/user-attachments/assets/09001616-1ae3-444e-80f8-561f9bb09d17" />
+
 ### 요청 흐름
 
 ```
-① Client → Internet Gateway → ALB (Public Subnet, Multi-AZ)
-② ALB → ECS Fargate API 태스크 (Private Subnet, AZ 분산) — 200 OK 즉시 응답
-③ API → SQS SendMessage                                  — 로그 버퍼링
-④ ECS Fargate Consumer → SQS 폴링 (Long Polling)          — 배치 수신
-⑤ Consumer → S3 업로드 (gzip NDJSON, 파티셔닝 키) → 성공 시 SQS Delete
-   └ 처리 5회 실패 메시지는 DLQ로 자동 격리
+1. Client → Internet Gateway → ALB 
+2.  ALB → ECS Fargate API 태스크 
+3.  API → Firehose PutRecord   
+4.  Firehose → S3 적재 
+5.  S3 → 90일 경과 → Glacier 자동 아카이빙 (Lifecycle 정책)
 ```
 
+API는 Firehose에 레코드를 넣은 뒤 곧바로 `200 OK`를 반환하므로, 클라이언트는 적재 완료를 기다리지 않습니다.
+
+
 ---
 
-## 2. 로컬 구현 ↔ AWS 매핑
+## 2. 기술 선택 근거
 
-| 역할 | 로컬 (Docker Compose) | AWS | 비고 |
+### 2-1. 왜 ECS Fargate 인가
+
+| 항목 | **ECS Fargate (선택)** | EC2 (자체 관리) |
+|---|---|---|
+| 서버/노드 관리 | 불필요 | AMI·패치·용량 직접 관리 |
+| 과금 | 태스크 실행 시간만큼 | 인스턴스 상시 과금 |
+| 상시 API에 적합 | 적합 | 적합하나 관리 부담 |
+| 확장 | 태스크 수 Auto Scaling | ASG 구성 필요 |
+
+- **관리 부담 최소화**: EC2처럼 OS 패치·AMI 관리·노드 스케일링을 신경 쓸 필요가 없습니다. 컨테이너만 올리면 됩니다.
+- **기존 자산 재사용**: 기존 FastAPI 컨테이너 이미지를 ECR에 올려 배포합니다.
+
+### 2-2. 왜 Firehose 인가 (Kinesis Data Streams / SQS 비교)
+
+로그를 **S3에 안정적·저비용으로 적재**하는 것이 목적입니다. 실시간 처리(수백 ms 이내 반응)는 필요하지 않습니다.
+
+| 항목 | **Data Firehose (선택)** | Kinesis Data Streams | SQS |
 |---|---|---|---|
-| 수집 API | FastAPI 컨테이너 | **ECS Fargate** + ALB | 기존 이미지 그대로 배포 |
-| 로그 버퍼 | Redis Streams (Consumer Group, XACK) | **SQS** (+ DLQ) | Receive→처리→Delete가 XREADGROUP→처리→XACK와 1:1 대응 |
-| 소비 워커 | Consumer 컨테이너 (배치 insert) | **ECS Fargate** Consumer | 배치 로직 유지, 목적지만 교체 |
-| 재처리 보장 | Redis pending 재처리 | SQS **Visibility Timeout** | 미처리 메시지 자동 재노출 |
-| 로그 저장소 | MongoDB | **S3** (파티셔닝 + 수명주기) | 4장 참고 |
-| 내부 네트워크 | `log-net` bridge | **VPC** Private Subnet + SG | 외부 노출은 ALB뿐 |
-| 헬스체크 | compose healthcheck | **ALB Health Check** (`/healthz`) | 로컬 엔드포인트 재사용 |
+| 주 용도 | 스트림을 S3/Redshift 등에 **자동 적재** | 실시간 스트림 처리 | 메시지 큐 (작업 분산·디커플링) |
+| 소비자(Consumer) 코드 | **불필요**  | 직접 구현 | 직접 구현 |
+| S3 적재 | **기본 내장** (버퍼링·압축·파티셔닝) | 별도 Consumer/Firehose 필요 | 별도 Consumer 필요 |
+| 샤드/용량 관리 | **불필요** (자동) | 샤드 관리 또는 On-Demand | 불필요 |
+| 체크포인트 관리 | **불필요** | 필요 | 불필요 |
+| 지연 시간 | 버퍼링으로 최소 ~60초 | 실시간 | 실시간 |
+| 비용 모델 | **수집 데이터량(GB)당** | 샤드 시간 + PUT 요청 | 요청 수당 |
+| 운영 부담 | **매우 낮음** | 높음 | 중간 |
 
----
+**결론**: 목적이 S3 아카이빙이고 실시간성이 불필요하므로 **Firehose가 최적**입니다.
 
-## 3. 컴퓨팅 선택: 왜 ECS(Fargate)인가
+- *Kinesis Data Streams* 는 이상 탐지·실시간 대시보드처럼 **즉시 처리**가 필요할 때 적합합니다. 지금은 그 요구가 없고, 도입 시 Consumer·체크포인트라는 관리 컴포넌트가 다시 늘어납니다.
+- *SQS* 는 워커 간 **작업 분산**이 목적일 때 적합합니다. S3로의 스트리밍 적재는 SQS의 목적이 아니며, 결국 배치·적재 Consumer를 직접 만들어야 합니다.
 
-과제 스펙상 "가상 서버(또는 컨테이너 서비스)"이므로 EC2도 요건은 충족하지만, 이미 컨테이너화된 워크로드라는 전제에서 EC2와 ECS를 비교했습니다.
+### 2-3. 왜 S3 인가 (DocumentDB가 아니라)
 
-| 기준 | EC2 (직접 운영) | **ECS on Fargate (채택)** |
+게임 로그의 데이터 특성은 **추가 전용(append-only), write-once·read-rarely** 입니다. 
+
+| 항목 | **Amazon S3 (선택)** | Amazon DocumentDB |
 |---|---|---|
-| 배포 단위 | VM + 수동/스크립트 배포 | 컨테이너 이미지 그대로 |
-| 직접 관리 범위 | OS 패치, Docker 설치, ASG, 배포 스크립트 | 태스크 정의만 |
-| 고정 비용 | 인스턴스 상시 과금 | 태스크 실행 시간만 과금 |
-| 운영 인력 부담 | 낮음 | 낮음 |
-| 현 워크로드 적합성 | 컨테이너 기반 파이프라인과 불일치 | 적합 |
+| 데이터 특성 적합도 | 추가 전용 로그에 최적 | 잦은 조회·수정 워크로드에 최적 |
+| 상시 실행 컴포넌트 | **없음 (서버리스)** | 클러스터 인스턴스 ×N 상시 실행 |
+| 비용 모델 | **저장한 용량 + 요청 수만큼** | **인스턴스 시간 24×7 상시 과금** |
+| 확장성 | 사실상 무제한 자동 | 인스턴스 사이징·스토리지 관리 필요 |
+| 내구성 | 99.999999999%(11 9s) | 복제본 기반 |
+| 분석 | **Athena/Glue로 직접 쿼리** | 자체 쿼리 엔진 |
+| 아카이빙 | **Lifecycle → Glacier 자동** | 별도 백업/export 필요 |
+| 운영 부담 | 매우 낮음 | 중간~높음 |
 
-- **EC2 제외 근거**: 과제 ①에서 이미 모든 컴포넌트를 컨테이너화했습니다. 이를 VM에 다시 수동 배포하면 컨테이너화의 이점(이미지 단위 배포·롤백, 환경 일관성)을 스스로 버리는 셈이고, AMI 관리·OS 패치·배포 스크립트라는 운영 비용이 새로 생깁니다. 컨테이너 워크로드에 어울리지 않는 선택입니다.
-- **ECS 내에서 Fargate를 선택한 이유** (vs ECS on EC2): EC2 launch type은 호스트 인스턴스 풀의 사이징·패치·빈패킹을 직접 관리해야 하지만, Fargate는 태스크 스펙만 정의하면 됩니다. 태스크 수 = 비용이라 트래픽 변동이 큰 로그 워크로드의 종량제 원칙에도 부합합니다. 상시 고부하로 예약 할인(Savings Plan) 최적화가 유리해지는 시점에 ECS on EC2 전환을 검토합니다.
+**결론**: 거의 수정되지 않는 로그를 위해 DB 클러스터를 상시 켜 두는 것은 비용·운영 양쪽에서 비효율적입니다. 트래픽이 없으면 컴퓨팅 비용이 들지 않는 S3가 이 워크로드에 맞습니다.
 
----
-
-## 4. 저장소 선택: 왜 DocumentDB가 아닌 S3인가
-
-로컬 구현(MongoDB)과의 호환성만 보면 DocumentDB(MongoDB 호환 관리형)가 가장 자연스럽지만, **현재 요구사항은 로그의 "적재"** 입니다. 조회 기능이 요구사항에 없는 상태에서 상시 기동 DB 클러스터를 두는 것은 대전제(비용 효율)에 어긋납니다.
-
-| 기준 | DocumentDB | **S3 (채택)** |
-|---|---|---|
-| 과금 구조 | 인스턴스 상시 과금 (최소 HA 구성도 월 $100대) + 스토리지 | 저장량 종량제 (GB당 ~$0.025) + 요청 |
-| 쓰기 확장성 | 인스턴스 스케일업 필요 | 사실상 무제한, 병목 없음 |
-| 운영 부담 | 사이징·패치·백업·비밀번호 관리 | 없음 (서버리스) |
-| 조회 | 인덱스 기반 즉시 쿼리 | Athena 스캔 쿼리 (초 단위, 스캔량 과금) |
-| 네트워크 | Data Subnet + SG + 전용 라우팅 필요 | **Gateway VPC Endpoint (무료)** → NAT 비용도 절감 |
-| 부수 효과 | — | VPC에서 Data Subnet 계층 자체가 삭제되어 구조 단순화 |
-
-- **채택 근거**: write-heavy / read-rare 로그 워크로드에서 저장 단가·쓰기 확장성·운영 부담 모두 S3가 우위입니다. 수명주기 정책(90일 후 Glacier IR 이전, 1년 후 삭제)으로 보존 비용을 자동 최적화하고, 키를 `dt=YYYY-MM-DD/hour=HH/`로 파티셔닝해 추후 Athena 분석에 그대로 대비합니다.
-- **감수한 트레이드오프와 대응**:
-  - *실시간 개별 조회 불가* — "특정 유저 최근 로그 즉시 조회" 같은 운영성 쿼리가 요구사항에 추가되면, 그 시점에 조회 전용 계층(DynamoDB 또는 DocumentDB)을 추가합니다. 필요가 확인되기 전에 미리 비용을 지불하지 않습니다.
-  - *Small file 문제* — 로그 1건당 객체 1개로 업로드하면 PUT 요청 비용과 Athena 성능이 모두 무너집니다. Consumer가 건수/시간 기준(예: 1,000건 또는 60초)으로 버퍼링해 gzip NDJSON으로 묶어 업로드합니다. 로컬 구현의 배치 `insert_many` 로직과 구조가 동일하며, 목적지만 바뀝니다.
+- **분석이 필요해지면?** S3에 쌓인 로그를 **Athena로 직접 SQL 쿼리**합니다. 상시 실행 DB 없이 필요할 때만 분석 비용이 발생합니다.
+- **Glacier 계층화**: 최근 로그는 S3 Standard(즉시 조회), 90일 지난 로그는 Glacier(저비용 장기 보관)로 Lifecycle 정책이 자동 이동시킵니다. 
 
 ---
 
-## 5. 버퍼 선택: 왜 Kinesis가 아닌 SQS인가
+## 3. 네트워크 설계 (VPC / Subnet / AZ)
 
-| 기준 | **SQS (채택)** | Kinesis Data Streams |
-|---|---|---|
-| 처리 모델 | 개별 메시지, 처리 후 삭제 | 스트림, 보존 기간 내 재생 |
-| 소비 확인 | Receive → 처리 → Delete | 체크포인트 직접 관리 (별도 DynamoDB 필요) |
-| 순서 보장 | 없음 | 샤드 내 보장 |
-| 다중 소비자 | 불가 | 가능 (fan-out) |
-| 실패 격리 | **DLQ 내장** | 직접 구현 |
-| 과금 | 요청 수 종량제 | 처리량 기반 |
-
-- 현 구조는 producer 1종 → consumer 1종이고, 로그에 타임스탬프가 있어 저장 순서 보장이 불필요합니다. Kinesis의 강점(순서·재생·다중 소비)을 쓸 일이 없는 상태에서 채택하면 체크포인트 저장소(DynamoDB)와 관리 포인트만 늘어납니다.
-- SQS의 Receive → 처리 → Delete는 로컬 Redis Streams의 XREADGROUP → 처리 → XACK와 의미상 1:1 대응이며, Visibility Timeout이 pending 재처리를, 내장 DLQ가 poison message 격리를 추가 구현 없이 해결합니다.
-- 같은 로그를 복수 소비자가 읽어야 하는 요구(예: 적재 + 실시간 분석 동시)가 생기면 SNS fan-out 또는 Kinesis 전환을 검토합니다.
-
----
-
-## 6. 네트워크 설계 (VPC / Subnet / AZ)
-
-| 계층 | CIDR (AZ-a / AZ-c) | 배치 리소스 | 외부 경로 |
+| 계층 | CIDR (AZ-2a / AZ-2c) | 배치 리소스 | 외부 경로 |
 |---|---|---|---|
 | Public | 10.0.0.0/24 / 10.0.1.0/24 | ALB, NAT Gateway | IGW |
-| Private (App) | 10.0.10.0/24 / 10.0.11.0/24 | ECS API·Consumer 태스크 | NAT (아웃바운드만), S3는 Gateway Endpoint 직결 |
+| Private | 10.0.10.0/24 / 10.0.11.0/24 | ECS Fargate API 태스크 | NAT Gateway (아웃바운드만) |
 
-- **가용 영역 2개(ap-northeast-2a / 2c)** 에 모든 계층을 동일 배치. ALB가 두 AZ의 API 태스크로 트래픽을 분산하며, 단일 AZ 장애 시에도 서비스가 유지됩니다.
-- **외부 노출 최소화**: 인터넷에서 직접 접근 가능한 것은 ALB(80/443)뿐. 태스크는 모두 Private Subnet에 격리합니다 (로컬 구현에서 8000 포트만 노출한 원칙과 동일).
-- **SQS·S3는 VPC 밖 리전 서비스**라 DB용 Data Subnet 계층이 필요 없고, SG 인바운드 규칙이 필요한 구간은 ALB → API(:8000) 하나뿐입니다.
-- **비용 최적화 지점**: S3 Gateway VPC Endpoint는 무료이며, 로그 업로드 트래픽(전송량의 대부분)이 NAT의 GB당 처리 비용을 우회합니다. NAT는 프로덕션 기준 AZ별 1개, 개발 환경은 `single_nat_gateway = true`로 1개만 생성합니다.
-- **IAM 최소 권한**: API 태스크는 `sqs:SendMessage`만, Consumer 태스크는 SQS 수신·삭제와 대상 버킷 `s3:PutObject`만 허용합니다.
-
+- **가용 영역 2개(ap-northeast-2a / 2c)** 에 걸쳐 배치. ALB가 두 AZ의 API 태스크로 부하를 분산하고, 단일 AZ 장애 시에도 서비스가 유지됩니다.
+- **외부 노출 최소화**: 인터넷에서 직접 닿는 것은 ALB(80/443)뿐이고, API 태스크는 Private Subnet에 격리됩니다.
+- **VPC Endpoint(비용 최적화)**: Private Subnet의 API 태스크가 Firehose로, Firehose가 S3로 보내는 트래픽은 **VPC Endpoint**를 통하면 NAT 데이터 처리 비용을 아끼고 트래픽이 AWS 내부망에 머뭅니다. 
+- S3·Glacier는 리전 관리형 서비스로 VPC 외부에 위치하며, Firehose가 관리형 전송 경로로 적재합니다.
 
 ---
 
-## 7. Terraform 코드 구성
+## 4. Terraform 코드 구성
+
+아키텍처 다이어그램과 1:1로 대응하는 **4개 모듈**로 구성했습니다.
 
 ```
 terraform/
-├── versions.tf                # Terraform ≥1.6, AWS Provider ~>5.0, 원격 백엔드(주석)
-├── variables.tf               # 입력 변수 (CIDR, 이미지 URI, 태스크 사양, 보존 기간 등)
-├── vpc.tf                     # ★ VPC, 2계층 Subnet ×2AZ, IGW, NAT, Route Table
-├── security.tf                # Security Group (SG 참조 기반 최소 권한)
-├── alb.tf                     # ALB, Target Group(ip, /healthz), HTTP Listener
-├── ecs.tf                     # ★ ECS 클러스터, IAM, API/Consumer 태스크·서비스, Auto Scaling
-├── sqs.tf                     # 로그 버퍼 SQS + DLQ (redrive 5회)
-├── s3.tf                      # 로그 버킷 (암호화·수명주기·Gateway Endpoint)
-├── outputs.tf                 # ALB DNS, 큐 URL, 버킷명 등
-└── terraform.tfvars.example   # 변수 예시 (민감정보 제외)
+├── main.tf                     # 모듈 조립 (network → alb / log_delivery → ecs_api)
+├── variables.tf                # 루트 입력 변수
+├── outputs.tf                  # API 엔드포인트, 버킷명 등 주요 출력
+├── versions.tf                 # Terraform ≥1.6, AWS Provider ~>5.0
+├── terraform.tfvars.example    # 변수 예시
+└── modules/
+    ├── network/                # ★ VPC, Public/Private Subnet ×2AZ, IGW, NAT, S3 Endpoint
+    ├── alb/                    # ALB, Target Group(/healthz), HTTP Listener, ALB SG
+    ├── ecs_api/                # ★ ECS 클러스터, Fargate API 태스크·서비스, IAM, Auto Scaling
+    └── log_delivery/           # Firehose Delivery Stream, S3 버킷, Glacier Lifecycle
 ```
 
-★ 과제에서 요구한 핵심 인프라(VPC/Subnet 구성, API 서버용 ECS 인프라)에 해당합니다.
+
+### 모듈 간 의존 관계
+
+```
+network ──┬──────────────► alb ──────► ecs_api
+          └──────────────────────────►   ▲
+                       log_delivery ─────┘  (Firehose 스트림 이름/ARN 주입)
+```
+
+- `ecs_api`는 `alb`의 SG ID·Target Group ARN, `log_delivery`의 Firehose 스트림을 입력으로 받습니다. 모듈 간 참조는 전부 output → variable로만 이루어져 각 모듈이 독립적으로 재사용 가능합니다.
+- IAM 최소 권한: API 태스크 역할은 지정된 Firehose 스트림에 대한 `firehose:PutRecord*`만 허용합니다.
+- `log_delivery`에는 다이어그램의 `+90 days` 흐름이 S3 Lifecycle 규칙(`transition → GLACIER`)으로 구현되어 있고, Firehose는 GZIP 압축 + 날짜 파티셔닝(`logs/year=/month=/day=`)으로 적재해 추후 Athena 분석에 대비했습니다.
+- `network`에는 다이어그램의 `S3 endpoint`가 Gateway 타입 VPC Endpoint(무료)로 구현되어 Private Subnet → S3 트래픽이 NAT를 우회합니다.
 
 ### 사용 방법
 
@@ -146,17 +146,36 @@ terraform plan        # 생성될 리소스 검토
 # terraform apply     # 실제 프로비저닝 시에만 실행
 ```
 
-- 모든 `.tf` 파일은 HCL 파서 기준 문법 검증을 완료했습니다. (`terraform validate`는 provider 다운로드가 필요해 미실행 — 과제 조건상 실행 검증 불요)
-- 하드코딩 없이 변수화 + `count` 기반 AZ 반복 구조로, AZ 추가 시 변수만 수정하면 됩니다.
+- 상태 파일 원격 백엔드(S3 + DynamoDB Lock)는 `versions.tf`에 주석으로 명시했습니다.
 
 ---
 
-## 8. 향후 확장 방향
+## 5. 추후 개선 방향
 
-필요가 확인되는 시점에 추가할 항목입니다 (미리 붙이지 않음 — 대전제 참고).
+현재 설계는 **저비용 로그 아카이빙**에 최적화되어 있습니다. 요구사항이 확장되면 아래 방향으로 발전시킬 수 있습니다.
 
-1. **분석 계층**: S3 파티셔닝 구조를 그대로 활용해 Glue Catalog + Athena 연결
-2. **조회 요구 발생 시**: 조회 전용 계층(DynamoDB/DocumentDB)을 Consumer의 이중 쓰기로 추가
-3. **다중 소비자 요구 발생 시**: SNS fan-out 또는 Kinesis 전환
-4. **HTTPS**: ACM 인증서 발급 후 443 리스너 추가, 80은 리다이렉트 전환
-5. **CI/CD**: GitHub Actions → ECR push → ECS 롤링 배포
+### 5-1. 로그 "분석" 요구사항이 나오면 → DocumentDB 도입
+
+지금 구조에서 분석은 S3에 쌓인 로그를 **Athena로 가끔 조회**하는 수준입니다. 하지만 아래처럼 **분석이 상시 요구사항**이 되면 이야기가 달라집니다.
+
+- 특정 유저·세션·아이템 기준으로 **자주, 낮은 지연**으로 조회해야 할 때
+- 인덱스 기반 조회, 집계, 대시보드 실시간 갱신이 필요할 때
+
+이때는 로그 분석 계층으로 **DocumentDB를 도입**합니다. Firehose가 S3에 적재하는 아카이빙 경로는 그대로 두고, 분석 대상 로그를 DocumentDB에도 적재(또는 S3 → DocumentDB 로딩)하여 **원본은 S3(저비용 보관), 분석은 DocumentDB(인덱스·쿼리)** 로 역할을 분리하는 구조입니다.
+
+
+### 5-2. "실시간성" 요구사항이 나오면 → Kinesis Data Streams 도입
+
+현재 Firehose는 버퍼링(최소 ~60초)을 거쳐 S3에 적재하므로 **준실시간(near-real-time)** 입니다. 아래처럼 즉시 처리가 필요해지면 실시간 스트림 계층을 추가합니다.
+
+- 어뷰징·핵·이상 행동 **실시간 탐지 및 알림**
+- 라이브 운영 대시보드(동시접속·이벤트 지표) **실시간 갱신**
+
+이때는 API와 Firehose 사이에 **Kinesis Data Streams**를 두고 트래픽을 팬아웃합니다.
+
+```
+API → Kinesis Data Streams ┬→ 실시간 소비자(EC2/ECS)  → 탐지·알림·대시보드
+                           └→ Firehose               → S3(기존 아카이빙 경로 유지)
+```
+
+이렇게 하면 **기존 S3 아카이빙은 그대로 두면서** 실시간 처리 경로만 얹을 수 있습니다. 
