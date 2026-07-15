@@ -105,7 +105,7 @@ variable "glacier_transition_days" {
 }
 
 variable "log_expiration_days" {
-  description = "로그 완전 삭제까지의 일수 (0이면 만료 없이 영구 보관)"
+  description = "로그 완전 삭제까지의 일수"
   type        = number
   default     = 0
 }

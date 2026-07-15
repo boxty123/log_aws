@@ -12,7 +12,6 @@
 # ------------------------------- S3 버킷 --------------------------------------
 
 resource "aws_s3_bucket" "logs" {
-  # 버킷 이름은 글로벌 유일해야 하므로 계정별 suffix를 붙여 충돌 방지
   bucket_prefix = "${var.name_prefix}-logs-"
 
   tags = {

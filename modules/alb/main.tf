@@ -21,7 +21,7 @@ resource "aws_security_group" "alb" {
   }
 
   ingress {
-    description = "HTTPS from anywhere (ACM 인증서 연결 시 사용)"
+    description = "HTTPS from anywhere"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"

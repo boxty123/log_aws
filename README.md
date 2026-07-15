@@ -8,10 +8,9 @@
 
 두 가지 원칙으로 컴포넌트를 선택했습니다. 각 선택의 구체적인 근거는 2장에서 다룹니다.
 
-- **원칙 1 — 비용 효율성**: 상시 실행되는 서버·클러스터를 최소화하고, 쓴 만큼만 과금되는 서버리스/관리형 컴포넌트로 대체합니다. 게임 로그는 **한 번 쓰고 거의 조회하지 않는(write-once, read-rarely)** 데이터라, 이를 위해 저장소를 24시간 켜 두는 것은 낭비이기 때문입니다.
-- **원칙 2 — 운영 효율성**: 장애·패치·모니터링 대상이 되는 컴포넌트 수 자체를 줄입니다. 버퍼링·배치·적재를 관리형 서비스에 맡겨 직접 운영할 표면을 최소화합니다.
+- **원칙 1 — 비용 효율성**: 상시 실행되는 서버·클러스터를 최소화하고, 쓴 만큼만 과금되는 서버리스/관리형 컴포넌트로 대체합니다. 
+- **원칙 2 — 운영 효율성**: 장애·패치·모니터링 대상이 되는 컴포넌트 수 자체를 줄입니다. 버퍼링·배치·적재를 관리형 서비스에 맡겨 운영 오버헤드를 최소화합니다.
 
-> 이 원칙에 따라 초기 1차안(Kinesis Data Streams + ECS Consumer + DocumentDB)을 **Firehose + S3 + Glacier**로 단순화했습니다.
 
 ---
 
@@ -42,7 +41,6 @@ API는 Firehose에 레코드를 넣은 뒤 곧바로 `200 OK`를 반환하므로
 |---|---|---|
 | 서버/노드 관리 | 불필요 | AMI·패치·용량 직접 관리 |
 | 과금 | 태스크 실행 시간만큼 | 인스턴스 상시 과금 |
-| 상시 API에 적합 | 적합 | 적합하나 관리 부담 |
 | 확장 | 태스크 수 Auto Scaling | ASG 구성 필요 |
 
 - **관리 부담 최소화**: EC2처럼 OS 패치·AMI 관리·노드 스케일링을 신경 쓸 필요가 없습니다. 컨테이너만 올리면 됩니다.
@@ -78,7 +76,7 @@ API는 Firehose에 레코드를 넣은 뒤 곧바로 `200 OK`를 반환하므로
 | 상시 실행 컴포넌트 | **없음 (서버리스)** | 클러스터 인스턴스 ×N 상시 실행 |
 | 비용 모델 | **저장한 용량 + 요청 수만큼** | **인스턴스 시간 24×7 상시 과금** |
 | 확장성 | 사실상 무제한 자동 | 인스턴스 사이징·스토리지 관리 필요 |
-| 내구성 | 99.999999999%(11 9s) | 복제본 기반 |
+| 내구성 | 99.999999999% | 복제본 기반 |
 | 분석 | **Athena/Glue로 직접 쿼리** | 자체 쿼리 엔진 |
 | 아카이빙 | **Lifecycle → Glacier 자동** | 별도 백업/export 필요 |
 | 운영 부담 | 매우 낮음 | 중간~높음 |
@@ -99,8 +97,8 @@ API는 Firehose에 레코드를 넣은 뒤 곧바로 `200 OK`를 반환하므로
 
 - **가용 영역 2개(ap-northeast-2a / 2c)** 에 걸쳐 배치. ALB가 두 AZ의 API 태스크로 부하를 분산하고, 단일 AZ 장애 시에도 서비스가 유지됩니다.
 - **외부 노출 최소화**: 인터넷에서 직접 닿는 것은 ALB(80/443)뿐이고, API 태스크는 Private Subnet에 격리됩니다.
-- **VPC Endpoint(비용 최적화)**: Private Subnet의 API 태스크가 Firehose로, Firehose가 S3로 보내는 트래픽은 **VPC Endpoint**를 통하면 NAT 데이터 처리 비용을 아끼고 트래픽이 AWS 내부망에 머뭅니다. 
-- S3·Glacier는 리전 관리형 서비스로 VPC 외부에 위치하며, Firehose가 관리형 전송 경로로 적재합니다.
+- **VPC Endpoint(비용 최적화)**: Firehose가 S3로 보내는 트래픽은 **VPC Endpoint**를 통하면 NAT 데이터 처리 비용을 아끼고 트래픽이 AWS 내부망에 머뭅니다. 
+- S3·Glacier는 리전 관리형 서비스로 VPC 외부에 위치합니다.
 
 ---
 
@@ -116,25 +114,27 @@ terraform/
 ├── versions.tf                 # Terraform ≥1.6, AWS Provider ~>5.0
 ├── terraform.tfvars.example    # 변수 예시
 └── modules/
-    ├── network/                # ★ VPC, Public/Private Subnet ×2AZ, IGW, NAT, S3 Endpoint
+    ├── network/                # VPC, Public/Private Subnet ×2AZ, IGW, NAT, S3 Endpoint
     ├── alb/                    # ALB, Target Group(/healthz), HTTP Listener, ALB SG
-    ├── ecs_api/                # ★ ECS 클러스터, Fargate API 태스크·서비스, IAM, Auto Scaling
+    ├── ecs_api/                # ECS 클러스터, Fargate API 태스크·서비스, IAM, Auto Scaling
     └── log_delivery/           # Firehose Delivery Stream, S3 버킷, Glacier Lifecycle
 ```
 
 
 ### 모듈 간 의존 관계
 
-```
-network ──┬──────────────► alb ──────► ecs_api
-          └──────────────────────────►   ▲
-                       log_delivery ─────┘  (Firehose 스트림 이름/ARN 주입)
+```mermaid
+flowchart LR
+    network -->|vpc·subnet| alb
+    network -->|vpc·subnet| ecs_api
+    alb -->|SG·Target Group ARN| ecs_api
+    log_delivery -->|Firehose 이름·ARN| ecs_api
 ```
 
-- `ecs_api`는 `alb`의 SG ID·Target Group ARN, `log_delivery`의 Firehose 스트림을 입력으로 받습니다. 모듈 간 참조는 전부 output → variable로만 이루어져 각 모듈이 독립적으로 재사용 가능합니다.
-- IAM 최소 권한: API 태스크 역할은 지정된 Firehose 스트림에 대한 `firehose:PutRecord*`만 허용합니다.
-- `log_delivery`에는 다이어그램의 `+90 days` 흐름이 S3 Lifecycle 규칙(`transition → GLACIER`)으로 구현되어 있고, Firehose는 GZIP 압축 + 날짜 파티셔닝(`logs/year=/month=/day=`)으로 적재해 추후 Athena 분석에 대비했습니다.
-- `network`에는 다이어그램의 `S3 endpoint`가 Gateway 타입 VPC Endpoint(무료)로 구현되어 Private Subnet → S3 트래픽이 NAT를 우회합니다.
+
+- **연결**: `ecs_api`가 `alb`의 SG ID·Target Group ARN과 `log_delivery`의 Firehose 스트림 이름·ARN을 입력받습니다. 참조는 전부 output → variable로만 이뤄집니다.
+- **재사용성**: 모듈이 서로를 직접 참조하지 않아 각각 독립적으로 재사용 가능합니다.
+- **IAM 최소 권한**: API 태스크 역할은 지정 스트림에 대한 `firehose:PutRecord*`만 허용합니다.
 
 ### 사용 방법
 
