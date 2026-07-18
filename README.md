@@ -97,9 +97,9 @@ API·Firehose의 운영 로그는 CloudWatch Logs에 남겨 장애를 진단합�
 | Private | 10.0.10.0/24 / 10.0.11.0/24 | ECS Fargate API 태스크 | NAT Gateway (아웃바운드만) |
 
 - **가용 영역 2개(ap-northeast-2a / 2c)** 에 걸쳐 배치. ALB가 두 AZ의 API 태스크로 부하를 분산하고, 단일 AZ 장애 시에도 서비스가 유지됩니다.
-- **외부 노출 최소화**: 인터넷에서 직접 닿는 것은 ALB(80/443)뿐이고, API 태스크는 Private Subnet에 격리됩니다.
+- **외부 노출 최소화**: 인터넷에서 직접 닿는 것은 ALB뿐이고, API 태스크는 Private Subnet에 격리됩니다.
 - **아웃바운드 경로**: Private Subnet의 아웃바운드 트래픽(Firehose 전송, CloudWatch 로그, ECR 이미지 pull 등)은 NAT Gateway를 경유합니다.
-- S3·Glacier는 리전 관리형 서비스로 VPC 외부에 위치합니다.
+- CloudWatch·Firehose·S3는 리전 관리형 서비스로 VPC 외부에 위치합니다.
 
 ---
 
@@ -108,12 +108,11 @@ API·Firehose의 운영 로그는 CloudWatch Logs에 남겨 장애를 진단합�
 아키텍처 다이어그램과 1:1로 대응하는 **4개 모듈**로 구성했습니다.
 
 ```
-terraform/
+.
 ├── main.tf                     # 모듈 조립 (network → alb / log_delivery → ecs_api)
-├── variables.tf                # 루트 입력 변수
+├── variables.tf                # 루트 입력 변수 (기본값 포함)
 ├── outputs.tf                  # API 엔드포인트, 버킷명 등 주요 출력
 ├── versions.tf                 # Terraform ≥1.6, AWS Provider ~>5.0
-├── terraform.tfvars.example    # 변수 예시
 └── modules/
     ├── network/                # VPC, Public/Private Subnet ×2AZ, IGW, NAT
     ├── alb/                    # ALB, Target Group(/healthz), HTTP Listener, ALB SG
@@ -140,11 +139,11 @@ flowchart LR
 ### 사용 방법
 
 ```bash
-cd terraform
-cp terraform.tfvars.example terraform.tfvars   # 이미지 URI 등 수정
-terraform init
-terraform plan        # 생성될 리소스 검토
-# terraform apply     # 실제 프로비저닝 시에만 실행
+terraform init                    # 프로바이더 플러그인 설치
+terraform fmt -check -recursive   # 포맷 검사
+terraform validate                # 문법·타입·모듈 참조 
+# terraform plan                    # 생성될 리소스 검토 (AWS 자격증명)
+# terraform apply                 # 실제 프로비저닝 시에만 
 ```
 
 - 상태 파일 원격 백엔드(S3 + DynamoDB Lock)는 `versions.tf`에 주석으로 명시했습니다.
