@@ -15,8 +15,7 @@
 ---
 
 ## 1. 아키텍처 구성도
-
-<img width="623" height="843" alt="Image" src="https://github.com/user-attachments/assets/09001616-1ae3-444e-80f8-561f9bb09d17" />
+<img width="623" height="843" alt="Image" src="https://github.com/user-attachments/assets/13f742d4-7a04-4b7d-958f-2cad776f86b8" />
 
 ### 요청 흐름
 
@@ -29,6 +28,8 @@
 ```
 
 API는 Firehose에 레코드를 넣은 뒤 곧바로 `200 OK`를 반환하므로, 클라이언트는 적재 완료를 기다리지 않습니다.
+
+API·Firehose의 운영 로그는 CloudWatch Logs에 남겨 장애를 진단합니다(각각 보관 30일).
 
 
 ---
@@ -97,7 +98,7 @@ API는 Firehose에 레코드를 넣은 뒤 곧바로 `200 OK`를 반환하므로
 
 - **가용 영역 2개(ap-northeast-2a / 2c)** 에 걸쳐 배치. ALB가 두 AZ의 API 태스크로 부하를 분산하고, 단일 AZ 장애 시에도 서비스가 유지됩니다.
 - **외부 노출 최소화**: 인터넷에서 직접 닿는 것은 ALB(80/443)뿐이고, API 태스크는 Private Subnet에 격리됩니다.
-- **VPC Endpoint(비용 최적화)**: Firehose가 S3로 보내는 트래픽은 **VPC Endpoint**를 통하면 NAT 데이터 처리 비용을 아끼고 트래픽이 AWS 내부망에 머뭅니다. 
+- **아웃바운드 경로**: Private Subnet의 아웃바운드 트래픽(Firehose 전송, CloudWatch 로그, ECR 이미지 pull 등)은 NAT Gateway를 경유합니다.
 - S3·Glacier는 리전 관리형 서비스로 VPC 외부에 위치합니다.
 
 ---
@@ -114,10 +115,10 @@ terraform/
 ├── versions.tf                 # Terraform ≥1.6, AWS Provider ~>5.0
 ├── terraform.tfvars.example    # 변수 예시
 └── modules/
-    ├── network/                # VPC, Public/Private Subnet ×2AZ, IGW, NAT, S3 Endpoint
+    ├── network/                # VPC, Public/Private Subnet ×2AZ, IGW, NAT
     ├── alb/                    # ALB, Target Group(/healthz), HTTP Listener, ALB SG
-    ├── ecs_api/                # ECS 클러스터, Fargate API 태스크·서비스, IAM, Auto Scaling
-    └── log_delivery/           # Firehose Delivery Stream, S3 버킷, Glacier Lifecycle
+    ├── ecs_api/                # ECS 클러스터, Fargate API 태스크·서비스, IAM, Auto Scaling, CloudWatch 로그 그룹
+    └── log_delivery/           # Firehose Delivery Stream, S3 버킷, Glacier Lifecycle, CloudWatch 로그 그룹
 ```
 
 
@@ -156,19 +157,16 @@ terraform plan        # 생성될 리소스 검토
 
 ### 5-1. 로그 "분석·검색" 요구사항 → OpenSearch 도입
 
-지금 구조에서 분석은 S3에 쌓인 로그를 **Athena로 가끔 조회**하는 수준입니다. 하지만 아래처럼 **자주 검색하거나 탐색형 대시보드**가 필요해지면 검색 계층을 추가합니다.
+지금 구조에서 분석은 S3에 쌓인 로그를 **Athena로 가끔 조회**하는 수준입니다. 하지만  **자주 검색하거나 탐색형 대시보드**가 필요해지면 검색 계층을 추가합니다.
 
-- 특정 유저·세션·아이템 이벤트를 **낮은 지연으로 검색**
-- 어뷰징·이상 패턴 탐색, 운영 대시보드 상시 조회
-
-이때는 **Firehose의 전송 대상에 OpenSearch를 추가**합니다. OpenSearch는 Firehose의 네이티브 목적지라 **소비자 코드 없이** 검색·대시보드(OpenSearch Dashboards)를 얻고, 원본은 계속 S3에 백업됩니다.
+**Firehose의 전송 대상에 OpenSearch를 추가**합니다. OpenSearch를 사용해 검색·대시보드(OpenSearch Dashboards)를 얻고, 원본은 계속 S3에 백업됩니다.
 
 ```
 API → Firehose ┬→ OpenSearch  (검색·대시보드)
                └→ S3          (원본 아카이빙, 기존 경로 유지)
 ```
 
-> **DocumentDB는?** 로그 "분석"이 아니라, 게임 백엔드가 **문서를 키로 읽고 쓰는 저장소**(MongoDB 호환·낮은 지연 조회)가 필요해질 때 별도로 검토합니다. 검색·대시보드가 목적이라면 OpenSearch가 맞습니다.
+>**DocumentDB는** 게임 백엔드가 **문서를 키로 읽고 쓰는 저장소**(낮은 지연 조회)가 필요해질 때 별도로 검토합니다.
 
 
 ### 5-2. "실시간성" 요구사항이 나오면 → Kinesis Data Streams 도입

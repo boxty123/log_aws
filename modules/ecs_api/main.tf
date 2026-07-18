@@ -61,7 +61,7 @@ data "aws_iam_policy_document" "ecs_assume" {
   }
 }
 
-# 실행 역할: ECR pull + CloudWatch 로그 전송
+# 실행 역할: ECR pull + Firehose PutRecord 허용 (최소 권한)
 resource "aws_iam_role" "task_execution" {
   name               = "${var.name_prefix}-task-execution-role"
   assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
@@ -145,6 +145,9 @@ resource "aws_ecs_service" "api" {
   desired_count   = var.api_desired_count
   launch_type     = "FARGATE"
 
+  # ALB 헬스체크 통과까지 유예 시간 부여 (부팅 지연 시 태스크 강제 종료 방지)
+  health_check_grace_period_seconds = 60
+
   network_configuration {
     subnets          = var.private_subnet_ids # 두 AZ에 자동 분산 배치
     security_groups  = [aws_security_group.api.id]
@@ -163,7 +166,11 @@ resource "aws_ecs_service" "api" {
 
   # Listener → Target Group 연결 이후 서비스가 생성되도록,
   # 루트 main.tf에서 module 단위 depends_on = [module.alb]로 순서를 보장합니다.
-  # (Terraform의 depends_on은 변수 참조가 불가)
+
+  # Auto Scaling이 조정한 desired_count를 apply 시 되돌리지 않도록 무시
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
 }
 
 # ------------------------------ Auto Scaling ----------------------------------

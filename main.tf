@@ -5,7 +5,7 @@
 #             └─ network 모듈 ─┘   └ ecs_api ┘   └──── log_delivery ────┘
 #
 #   모듈 구성
-#     network      : VPC, Public/Private Subnet ×2AZ, IGW, NAT, S3 VPC Endpoint
+#     network      : VPC, Public/Private Subnet ×2AZ, IGW, NAT
 #     alb          : Application Load Balancer, Target Group(/healthz), Listener
 #     ecs_api      : ECS 클러스터, Fargate API 태스크/서비스, IAM, Auto Scaling
 #     log_delivery : Firehose Delivery Stream, S3 버킷, Glacier Lifecycle
@@ -24,7 +24,6 @@ module "network" {
   public_subnet_cidrs  = var.public_subnet_cidrs
   private_subnet_cidrs = var.private_subnet_cidrs
   single_nat_gateway   = var.single_nat_gateway
-  aws_region           = var.aws_region
 }
 
 module "log_delivery" {
@@ -40,11 +39,11 @@ module "log_delivery" {
 module "alb" {
   source = "./modules/alb"
 
-  name_prefix        = local.name_prefix
-  vpc_id             = module.network.vpc_id
-  public_subnet_ids  = module.network.public_subnet_ids
-  target_port        = var.api_container_port
-  health_check_path  = "/healthz"
+  name_prefix       = local.name_prefix
+  vpc_id            = module.network.vpc_id
+  public_subnet_ids = module.network.public_subnet_ids
+  target_port       = var.api_container_port
+  health_check_path = "/healthz"
 }
 
 module "ecs_api" {

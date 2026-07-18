@@ -12,8 +12,3 @@ output "private_subnet_ids" {
   description = "Private Subnet ID 목록"
   value       = aws_subnet.private[*].id
 }
-
-output "s3_vpc_endpoint_id" {
-  description = "S3 Gateway Endpoint ID"
-  value       = aws_vpc_endpoint.s3.id
-}

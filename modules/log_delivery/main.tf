@@ -120,6 +120,15 @@ resource "aws_iam_role_policy" "firehose_s3" {
           aws_s3_bucket.logs.arn,
           "${aws_s3_bucket.logs.arn}/*"
         ]
+      },
+      # 적재 성공/실패 로그를 CloudWatch Logs에 기록 (cloudwatch_logging_options 대응)
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "${aws_cloudwatch_log_group.firehose.arn}:*"
       }
     ]
   })

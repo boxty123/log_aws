@@ -86,6 +86,4 @@ resource "aws_lb_listener" "http" {
     target_group_arn = aws_lb_target_group.api.arn
   }
 
-  # 실서비스에서는 ACM 인증서를 발급받아 443 리스너를 추가하고,
-  # 80 리스너는 HTTPS 리다이렉트로 전환하는 것을 권장합니다.
 }

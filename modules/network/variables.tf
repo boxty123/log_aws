@@ -28,8 +28,3 @@ variable "single_nat_gateway" {
   type        = bool
   default     = false
 }
-
-variable "aws_region" {
-  description = "S3 Endpoint 서비스 이름 구성에 사용"
-  type        = string
-}

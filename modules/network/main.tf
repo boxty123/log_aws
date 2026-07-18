@@ -1,11 +1,11 @@
 # ------------------------------------------------------------------------------
-# modules/network — VPC / Subnet / IGW / NAT / Route Table / S3 VPC Endpoint
+# modules/network — VPC / Subnet / IGW / NAT / Route Table
 #
 # 다이어그램 대응
 #   - VPC 10.0.0.0/16, 가용 영역 2a / 2c
 #   - Public Subnet 10.0.0.0/24, 10.0.1.0/24  : IGW, ALB, NAT ×2
 #   - Private Subnet 10.0.10.0/24, 10.0.11.0/24 : ECS Fargate API 태스크
-#   - S3 Gateway Endpoint : Private Subnet → S3 트래픽을 NAT 없이 AWS 내부망으로
+#   - Private 아웃바운드(Firehose·CloudWatch·ECR 등)는 모두 NAT Gateway 경유
 # ------------------------------------------------------------------------------
 
 locals {
@@ -133,23 +133,4 @@ resource "aws_route_table_association" "private" {
   count          = local.az_count
   subnet_id      = aws_subnet.private[count.index].id
   route_table_id = aws_route_table.private[count.index].id
-}
-
-# --------------------------- S3 Gateway Endpoint ------------------------------
-# 다이어그램의 "S3 endpoint".
-# Private Subnet에서 S3로 가는 트래픽을 NAT를 거치지 않고 AWS 내부망으로 직결
-# → NAT 데이터 처리 비용 절감 (설계 원칙 1: 비용 효율).
-# Gateway 타입 Endpoint는 무료입니다.
-# (참고: Firehose → S3 적재 자체는 AWS 관리형 경로로 이루어지며,
-#  이 Endpoint는 VPC 내부 리소스가 S3에 직접 접근할 때의 경로를 최적화합니다.)
-
-resource "aws_vpc_endpoint" "s3" {
-  vpc_id            = aws_vpc.main.id
-  service_name      = "com.amazonaws.${var.aws_region}.s3"
-  vpc_endpoint_type = "Gateway"
-  route_table_ids   = aws_route_table.private[*].id
-
-  tags = {
-    Name = "${var.name_prefix}-s3-endpoint"
-  }
 }
