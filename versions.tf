@@ -11,7 +11,7 @@ terraform {
     }
   }
 
-  # 실무에서는 팀 협업을 위해 S3 + DynamoDB Lock 원격 백엔드를 사용합니다.
+  # S3 + DynamoDB Lock 원격 백엔드
   # backend "s3" {
   #   bucket         = "game-log-tfstate"
   #   key            = "log-pipeline/terraform.tfstate"

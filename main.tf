@@ -1,5 +1,5 @@
 # ------------------------------------------------------------------------------
-# main.tf — 모듈 조립 (아키텍처 다이어그램과 1:1 대응)
+# main.tf — 모듈 조립
 #
 #   Client → IGW → [ALB] → [ECS Fargate API] → [Firehose] → [S3] → (+90d) Glacier
 #             └─ network 모듈 ─┘   └ ecs_api ┘   └──── log_delivery ────┘

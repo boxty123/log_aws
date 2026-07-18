@@ -64,7 +64,7 @@ variable "api_memory" {
 }
 
 variable "firehose_stream_name" {
-  description = "로그 전송 대상 Firehose 스트림 이름 (컨테이너 환경변수로 주입)"
+  description = "로그 전송 대상 Firehose 스트림 이름"
   type        = string
 }
 
